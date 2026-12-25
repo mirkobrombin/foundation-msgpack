@@ -1,0 +1,41 @@
+package msgpack
+
+import datetime
+import octets
+
+// Writes a moment in the shortest of the three forms that hold it.
+fn timeData(value datetime.Stamp) octets.Octets {
+    const seconds = octets.Unsigned(value.Unix)
+    const nanosecond = octets.Unsigned(value.Nanosecond)
+    var out = octets.New()
+    if seconds >> 34 != 0 {
+        out.PushBig(nanosecond, 4)
+        out.PushBig(seconds, 8)
+        return out
+    }
+    if seconds >> 32 == 0 && nanosecond == 0 {
+        out.PushBig(seconds, 4)
+        return out
+    }
+    out.PushBig((nanosecond << 34) | seconds, 8)
+    out
+}
+
+fn timeOf(data octets.Octets) Option<datetime.Stamp> {
+    if data.Len() == 4 return stamp(data.Big(0, 4), 0)
+    if data.Len() == 8 {
+        const whole = data.Big(0, 8)
+        return stamp(whole & 0x3FFFFFFFF, whole >> 34)
+    }
+    if data.Len() == 12 return stamp(data.Big(4, 8), data.Big(0, 4))
+    .None
+}
+
+fn stamp(seconds u64, nanosecond u64) Option<datetime.Stamp> {
+    if nanosecond > 999999999 return .None
+    .Some(datetime.Stamp {
+        Unix = octets.Signed(seconds)
+        Nanosecond = octets.Signed(nanosecond)
+        Offset = 0
+    })
+}

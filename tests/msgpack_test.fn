@@ -1,0 +1,160 @@
+package msgpack
+
+import octets
+import std.fs
+import std.text
+
+fn hex(value String) octets.Octets {
+    const out = octets.FromHex(value) else {
+        panic("not hexadecimal: " + value)
+    }
+    out
+}
+
+fn read(value String) Document {
+    const document = Parse(hex(value)) else reason {
+        panic(value + ": " + reason)
+    }
+    document
+}
+
+test "values have the shortest form that others give them" {
+    const all = fs.ReadTextSync("testdata/values.txt", 16777216) else {
+        panic("cannot read the values")
+    }
+    var rest = octets.FromText(all)
+    var at usize = 0
+    var seen = 0
+    while at < rest.Len() {
+        const gap = rest.Find(32, at) else {
+            panic("no blank")
+        }
+        const end = rest.Find(10, gap) else {
+            panic("no line end")
+        }
+        const given = rest.Part(at, gap).Text() else {
+            panic("text")
+        }
+        const want = rest.Part(gap + 1, end).Text() else {
+            panic("text")
+        }
+        const document = read(given)
+        var out = NewWriter()
+        document.Copy(document.Root(), &out)
+        const written = out.Finish() else reason {
+            panic(reason)
+        }
+        const got = written.Hex()
+        if got != want {
+            panic(given + " gave " + got + ", not " + want)
+        }
+        expect(document.Raw(document.Root()).Hex() == given)
+        seen += 1
+        at = end + 1
+    }
+    expect(seen > 1300)
+}
+
+test "what is not well-formed is refused" {
+    const wrong = [
+        "", "c1", "cc", "cd01", "ce010203", "cf01", "d0", "d1ff", "d2", "d3",
+        "ca0000", "cb00", "a161a2", "a2c3", "a1ff", "d9", "d90561", "da0001",
+        "c4", "c40201", "c7", "c701", "c70105", "d4", "d405", "d80500", "91",
+        "9200", "dc", "dc0001", "ddffffffff00", "81", "8100", "de0001",
+        "dfffffffff", "0000", "8201020103", "820102cc0103"
+    ]
+    for value in wrong {
+        match Parse(hex(value)) {
+            Ok(document): panic("took " + value)
+            Err(reason): expect(text.StartsWith(reason, "byte "))
+        }
+    }
+    var deep = octets.New()
+    deep.Resize(100000, 0x91)
+    match Parse(deep) {
+        Ok(document): panic("too deep")
+        Err(reason): expect(text.EndsWith(reason, "nest too deeply"))
+    }
+}
+
+test "moments have three forms" {
+    const cases = [
+        ["d6ff5a4af6a5", "2018-01-02T03:04:05Z"],
+        ["d7ffa1dcd7c85a4af6a5", "2018-01-02T03:04:05.678901234Z"],
+        ["c70cff00000000ffffffffffffffff", "1969-12-31T23:59:59Z"],
+        ["d7ff0000000100000000", "2106-02-07T06:28:16Z"]
+    ]
+    for one in cases {
+        const document = read(one[0])
+        const moment = document.AsTime(document.Root()) else {
+            panic("no moment")
+        }
+        if moment.Text() != one[1] {
+            panic(one[0] + " is " + moment.Text())
+        }
+        var out = NewWriter()
+        out.Time(moment)
+        const written = out.Finish() else reason {
+            panic(reason)
+        }
+        expect(written.Hex() == one[0])
+    }
+    const late = read("d7ffffffffff00000000")
+    expect(late.AsTime(late.Root()).IsNone())
+}
+
+test "a writer keeps the order and tells mistakes" {
+    var out = NewWriter()
+    out.StartMap()
+    out.Text("b")
+    out.StartList()
+    out.Integer(-33)
+    out.Bool(true)
+    out.Extension(-5, octets.FromText("abc"))
+    out.End()
+    out.Integer(10)
+    out.Null()
+    out.End()
+    const written = out.Finish() else reason {
+        panic(reason)
+    }
+    expect(written.Hex() == "82a16293d0dfc3c703fb6162630ac0")
+    const document = read(written.Hex())
+    const list = document.Field(document.Root(), "b") else {
+        panic("no list")
+    }
+    const last = document.Item(list, 2) else {
+        panic("no item")
+    }
+    const extension = document.AsExtension(last) else {
+        panic("no extension")
+    }
+    expect(extension.Type == -5 && extension.Data.Hex() == "616263")
+    expect(document.AsTime(last).IsNone())
+    expect(document.FieldAt(document.Root(), 10).IsSome())
+    expect(mistake(fn(&out Writer) void {}) == "nothing is written")
+    expect(mistake(fn(&out Writer) void {
+        out.StartMap()
+        out.Null()
+        out.End()
+    }) == "a key has no value")
+    expect(mistake(fn(&out Writer) void {
+        out.StartList()
+    }) == "a list or map is not ended")
+    expect(mistake(fn(&out Writer) void {
+        out.Extension(200, octets.New())
+    }) == "the type of an extension is one byte")
+    expect(mistake(fn(&out Writer) void {
+        out.Null()
+        out.Null()
+    }) == "there is more than one value")
+}
+
+fn mistake(write fn(&Writer) void) String {
+    var out = NewWriter()
+    write(&out)
+    match out.Finish() {
+        Ok(written): "none"
+        Err(reason): text.Copy(reason)
+    }
+}

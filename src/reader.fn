@@ -1,0 +1,248 @@
+package msgpack
+
+import octets
+import std.format
+import vec
+
+struct reader {
+    document Document
+    at usize
+    depth i32
+    wrong String
+
+    fn fail(&self, reason String) void {
+        if self.wrong == "" {
+            self.wrong = "byte " + format.Usize(self.at) + ": " + reason
+        }
+    }
+
+    fn ok(self) bool {
+        self.wrong == ""
+    }
+
+    fn left(self) usize {
+        self.document.data.Len() - self.at
+    }
+
+    // Reads a number of some bytes.
+    fn number(&self, size usize) u64 {
+        if self.left() < size {
+            self.fail("data ends too early")
+            return 0
+        }
+        self.at += size
+        self.document.data.Big(self.at - size, size)
+    }
+
+    fn add(&self, kind Kind, start usize, number u64) usize {
+        const index = self.document.items.Len()
+        self.document.items.Push(item {
+            kind = kind
+            start = start
+            end = self.at
+            number = number
+            negative = false
+            inner = vec.NewWords()
+        })
+        index
+    }
+
+    // Reads a value and returns its place among all.
+    fn value(&self) usize {
+        const start = self.at
+        const code = self.number(1)
+        if !self.ok() return 0
+        self.depth += 1
+        if self.depth > 200 {
+            self.fail("values nest too deeply")
+            return 0
+        }
+        const index = self.valueOf(code, start)
+        self.depth -= 1
+        const end = self.at
+        discard self.document.items.Edit(
+            index,
+            fn(&item item) void capture(end) {
+                item.end = end
+            }
+        )
+        index
+    }
+
+    fn valueOf(&self, code u64, start usize) usize {
+        if code < 0x80 return self.add(.Integer, start, code)
+        if code < 0x90 return self.collection(true, code - 0x80, start)
+        if code < 0xA0 return self.collection(false, code - 0x90, start)
+        if code < 0xC0 return self.span(.Text, code - 0xA0, start)
+        self.coded(code, start)
+    }
+
+    // Reads a value whose first byte holds nothing but its kind, or a small
+    // number below zero.
+    fn coded(&self, code u64, start usize) usize {
+        if code >= 0xE0 return self.whole(255 - code, true, start)
+        if code == 0xC0 return self.add(.Null, start, 0)
+        if code == 0xC1 {
+            self.fail("no value starts with this byte")
+            return 0
+        }
+        if code < 0xC4 return self.add(.Bool, start, code - 0xC2)
+        self.wide(code, start)
+    }
+
+    // Reads a value whose size or number comes in bytes of its own.
+    fn wide(&self, code u64, start usize) usize {
+        if code < 0xC7 return self.span(.Bytes, self.size(code - 0xC4), start)
+        if code < 0xCA return self.extension(self.size(code - 0xC7), start)
+        if code == 0xCA {
+            const bits = octets.Widened(self.number(4), 8, 23)
+            return self.add(.Float, start, bits)
+        }
+        if code == 0xCB {
+            const bits = self.number(8)
+            return self.add(.Float, start, bits)
+        }
+        if code < 0xD0 {
+            const number = self.size(code - 0xCC)
+            return self.add(.Integer, start, number)
+        }
+        if code < 0xD4 return self.signed(code - 0xD0, start)
+        self.wider(code, start)
+    }
+
+    fn wider(&self, code u64, start usize) usize {
+        const one u64 = 1
+        if code < 0xD9 return self.extension(one << (code - 0xD4), start)
+        if code < 0xDC return self.span(.Text, self.size(code - 0xD9), start)
+        const count = self.size(code % 2 + 1)
+        self.collection(code > 0xDD, count, start)
+    }
+
+    // Reads a number of 1, 2, 4 or 8 bytes.
+    fn size(&self, power u64) u64 {
+        const one usize = 1
+        self.number(one << usize.From(power))
+    }
+
+    fn signed(&self, power u64, start usize) usize {
+        const number = self.size(power)
+        const one u64 = 1
+        const bits = (one << power) * 8
+        if number >> (bits - 1) == 0 return self.whole(number, false, start)
+        // All ones minus the number is -1 minus its value.
+        const most = ((one << (bits - 1)) - 1) * 2 + 1
+        self.whole(most - number, true, start)
+    }
+
+    fn whole(&self, number u64, negative bool, start usize) usize {
+        const index = self.add(.Integer, start, number)
+        discard self.document.items.Edit(
+            index,
+            fn(&item item) void capture(negative) {
+                item.negative = negative
+            }
+        )
+        index
+    }
+
+    fn extension(&self, size u64, start usize) usize {
+        const code = self.number(1)
+        const type = code if code < 128 else code + 0xFFFFFFFFFFFFFF00
+        const index = self.span(.Extension, size, start)
+        discard self.document.items.Edit(
+            index,
+            fn(&item item) void capture(type) {
+                item.number = type
+            }
+        )
+        index
+    }
+
+    // Reads a value that is some bytes.
+    fn span(&self, kind Kind, size u64, start usize) usize {
+        const index = self.add(kind, start, 0)
+        if !self.ok() return index
+        if size > u64.From(self.left()) {
+            self.fail("data ends too early")
+            return index
+        }
+        const end = self.at + usize.From(size)
+        if kind == .Text {
+            const part = self.document.data.Part(self.at, end)
+            if part.Text().IsNone() {
+                self.fail("text is not UTF-8")
+            }
+        }
+        self.put(index, self.at)
+        self.put(index, end)
+        self.at = end
+        index
+    }
+
+    fn put(&self, index usize, value usize) void {
+        discard self.document.items.Edit(
+            index,
+            fn(&item item) void capture(value) {
+                item.inner.Push(u64.From(value))
+            }
+        )
+    }
+
+    fn collection(&self, map bool, count u64, start usize) usize {
+        const kind Kind = .Map if map else .List
+        const index = self.add(kind, start, 0)
+        var left = count
+        while self.ok() && left > 0 {
+            left -= 1
+            const first = self.value()
+            self.put(index, first)
+            if map && self.ok() {
+                const second = self.value()
+                self.put(index, second)
+                self.name(index, first, second)
+            }
+        }
+        index
+    }
+
+    fn name(&self, map usize, key usize, value usize) void {
+        if !self.ok() return
+        const name = nameOf(map, self.document.keyName(Node { index = key }))
+        if self.document.names.Set($name, value).IsSome() {
+            self.fail("a key is there twice")
+        }
+    }
+}
+
+// Reads the value that some bytes start with. `Size` tells where the rest
+// starts.
+fn ParseFirst(data octets.Octets) Result<Document, String> {
+    var work = reader {
+        document = Document {
+            data = data.Copy()
+            items = vec.New<item>()
+            names = vec.NewMap<usize>()
+        }
+        at = 0
+        depth = 0
+        wrong = ""
+    }
+    discard work.value()
+    const reader { document wrong at depth } = work
+    if wrong != "" return .Err(wrong)
+    .Ok(document)
+}
+
+// Reads bytes that hold one value. An error tells at which byte it is. A key
+// that is there twice in a map is an error too.
+fn Parse(data octets.Octets) Result<Document, String> {
+    const document = ParseFirst(data) else reason {
+        return .Err(reason)
+    }
+    if document.Size() < data.Len() {
+        return .Err(
+            "byte " + format.Usize(document.Size()) + ": there is more data"
+        )
+    }
+    .Ok(document)
+}
